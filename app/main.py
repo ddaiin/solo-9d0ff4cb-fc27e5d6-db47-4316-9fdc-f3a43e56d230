@@ -63,8 +63,16 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        # Any job that was in flight when the previous process stopped is
-        # interrupted; published artifacts stay downloadable.
+        # The absolute runtime cap is stored on each job (created_at +
+        # max_runtime_seconds), so it survives restarts: a job whose deadline
+        # passed while the process was down is failed as a timeout first.
+        # Only jobs still within their cap are reconciled as "interrupted".
+        expired = storage.expire_overdue_jobs()
+        if expired:
+            log.warning(
+                "failed %s job(s) that reached the runtime cap while stopped",
+                len(expired),
+            )
         interrupted = storage.mark_interrupted()
         if interrupted:
             log.warning("marked %s in-flight job(s) interrupted", interrupted)

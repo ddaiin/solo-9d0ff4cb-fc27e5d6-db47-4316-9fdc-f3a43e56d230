@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 from conftest import SAMPLE_FILES, submit, wait_for_state
@@ -88,3 +89,33 @@ def test_orphan_round_zip_removed_on_startup(tmp_path):
     with _client_for(data_dir) as client:
         assert client.get("/healthz").status_code == 200
     assert not orphan.exists()
+
+
+def test_job_past_runtime_cap_on_restart_is_failed_not_interrupted(tmp_path):
+    """The absolute cap survives restarts: an overdue in-flight job times out."""
+    data_dir = tmp_path / "data"
+    with _client_for(data_dir) as client:
+        job = submit(
+            client,
+            SAMPLE_FILES,
+            first_delay_seconds=30,
+            retry_delay_seconds=30,
+            first_wait_seconds=0.1,
+            max_runtime_seconds=1.0,
+        )
+        job_id = job["job_id"]
+        assert job["state"] == "running"
+        # Let the 1 s absolute cap pass while the process is still alive, then
+        # shut down so the second process has to reconcile the overdue job.
+        time.sleep(1.3)
+
+    # New process after the cap has passed: startup must reconcile it as a
+    # runtime-limit failure rather than a generic interruption.
+    with _client_for(data_dir) as client:
+        again = client.get(f"/jobs/{job_id}").json()
+        assert again["state"] == "failed"
+        assert "runtime limit" in (again["detail"] or "")
+        assert all(a["state"] == "failed" for a in again["attempts"])
+        assert client.get(f"/jobs/{job_id}/artifact").status_code == 404
+        # No late result can ever publish against the settled job.
+        assert client.get(f"/jobs/{job_id}/winner").status_code == 404

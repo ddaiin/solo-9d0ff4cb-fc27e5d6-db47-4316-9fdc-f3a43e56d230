@@ -96,4 +96,62 @@ echo "-- 4) docs + openapi reachable"
 curl -fsS -o /dev/null -w 'docs=%{http_code}\n' "$BASE/docs"
 curl -fsS -o /dev/null -w 'openapi=%{http_code}\n' "$BASE/openapi.json"
 
+echo "-- 5) absolute runtime cap: no late retry, no post-cap ZIP, procs reaped"
+CAP=$(submit -F "files=@$DATA/a.txt;filename=a.txt" \
+  -F "first_fail=true" -F "retry_delay_seconds=30" \
+  -F "first_wait_seconds=0.1" -F "max_runtime_seconds=1" | jq -r .job_id)
+echo "cap job=$CAP"
+for _ in $(seq 1 100); do
+  CAP_STATE=$(curl -fsS "$BASE/jobs/$CAP" | jq -r .state)
+  [ "$CAP_STATE" != "running" ] && break
+  sleep 0.1
+done
+curl -fsS "$BASE/jobs/$CAP" | jq -c '{state,detail,attempts:[.attempts[]|{round,state}]}'
+[ "$CAP_STATE" = "failed" ] || { echo "expected failed, got $CAP_STATE"; exit 1; }
+curl -fsS "$BASE/jobs/$CAP" | jq -e '.detail | test("runtime limit")' >/dev/null
+curl -fsS "$BASE/jobs/$CAP" | jq -e '[.attempts[].state] | all(. == "failed")' >/dev/null
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/jobs/$CAP/artifact")" = "404" ] \
+  || { echo "cap job must not publish an artifact"; exit 1; }
+# A still-running executor at the cap must be terminated and reaped.
+SLOW_CAP=$(submit -F "files=@$DATA/a.txt;filename=a.txt" \
+  -F "first_delay_seconds=30" -F "retry_delay_seconds=30" \
+  -F "first_wait_seconds=0.1" -F "max_runtime_seconds=1" | jq -r .job_id)
+for _ in $(seq 1 100); do
+  ST=$(curl -fsS "$BASE/jobs/$SLOW_CAP" | jq -r .state)
+  [ "$ST" != "running" ] && break
+  sleep 0.1
+done
+[ "$ST" = "failed" ] || { echo "expected slow-cap job failed, got $ST"; exit 1; }
+for _ in $(seq 1 50); do
+  # Scope to this job's own executors; the SIGKILL restart test above leaves
+  # orphans of a different job behind on purpose (SIGKILL cannot run cleanup).
+  pgrep -f "[a]pp.executor.*$SLOW_CAP" >/dev/null || break
+  sleep 0.1
+done
+if pgrep -af "[a]pp.executor.*$SLOW_CAP"; then
+  echo "executor process leaked past the runtime cap"; exit 1
+fi
+echo "runtime cap enforced, executors reaped"
+
+echo "-- 6) ZIP published before the cap stays downloadable afterwards"
+EARLY=$(submit -F "files=@$DATA/a.txt;filename=a.txt" \
+  -F "first_delay_seconds=0.1" -F "retry_delay_seconds=30" \
+  -F "first_wait_seconds=0.05" -F "max_runtime_seconds=1" | jq -r .job_id)
+for _ in $(seq 1 100); do
+  EST=$(curl -fsS "$BASE/jobs/$EARLY" | jq -r .state)
+  [ "$EST" != "running" ] && break
+  sleep 0.1
+done
+[ "$EST" = "succeeded" ] || { echo "expected early job succeeded, got $EST"; exit 1; }
+EARLY_SHA=$(curl -fsS "$BASE/jobs/$EARLY" | jq -r .artifact.sha256)
+sleep 1.3  # past the absolute cap; the straggler retry is stood down
+curl -fsS "$BASE/jobs/$EARLY" | jq -c '{state,winner_round,sha:.artifact.sha256}'
+[ "$(curl -fsS "$BASE/jobs/$EARLY" | jq -r .artifact.sha256)" = "$EARLY_SHA" ] \
+  || { echo "published artifact changed after the cap"; exit 1; }
+curl -fsS "$BASE/jobs/$EARLY/artifact" -o "$DATA/early.zip"
+[ "$(sha256sum "$DATA/early.zip" | cut -d' ' -f1)" = "$EARLY_SHA" ] \
+  || { echo "downloaded zip hash mismatch after the cap"; exit 1; }
+curl -fsS "$BASE/jobs/$EARLY/winner" | jq -e '.sha256 == $sha' --arg sha "$EARLY_SHA" >/dev/null
+echo "pre-cap publication survives the cap"
+
 echo "E2E OK ($DATA)"

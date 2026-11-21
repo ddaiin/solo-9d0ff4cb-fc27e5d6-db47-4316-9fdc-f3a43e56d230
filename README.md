@@ -44,7 +44,7 @@ CI_PACKAGER_DATA_DIR=./data uvicorn app.main:app --port 8000
 | `first_fail` | `false` | make round 1 fail |
 | `retry_fail` | `false` | make round 2 fail |
 | `first_wait_seconds` | `10` | how long round 1 may run before a retry is started |
-| `max_runtime_seconds` | `900` | absolute job cap; must exceed `first_wait_seconds` |
+| `max_runtime_seconds` | `900` | absolute, terminal job cap (min `1`); must exceed `first_wait_seconds`. Once it passes the undecided job fails on a runtime-limit error, no retry starts or publishes, and running executors are killed |
 
 Limits (env): `CI_PACKAGER_MAX_FILES` (20), `CI_PACKAGER_MAX_FILE_BYTES`
 (2 MiB), `CI_PACKAGER_MAX_TOTAL_BYTES` (5 MiB).
@@ -57,8 +57,18 @@ Limits (env): `CI_PACKAGER_MAX_FILES` (20), `CI_PACKAGER_MAX_FILE_BYTES`
 * The first ZIP that validates and commits is published; late valid results are
   recorded as `superseded` and never replace it.
 * Both rounds failing (or the runtime cap) makes the job `failed`.
-* A restart marks in-flight jobs `interrupted`; published artifacts and winner
-  records stay downloadable.
+* `max_runtime_seconds` is an **absolute, terminal cap** for the whole job:
+  once it passes the undecided job fails with a runtime-limit error, no retry is
+  started or published past the cap (even while round 1 is still reporting its
+  failure), running executors are terminated and reaped, and any candidate ZIP
+  is discarded.  The deadline (`created_at + max_runtime_seconds`) is stored in
+  SQLite, so a cap reached while the service is down is enforced at the next
+  startup instead of being forgotten.
+* A ZIP published **before** the cap is unaffected: it stays downloadable and
+  its winner record remains queryable; only late stragglers are stood down.
+* A restart marks in-flight jobs still within their cap `interrupted`; jobs
+  already past the cap are failed on the timeout.  Published artifacts and
+  winner records always stay downloadable.
 
 ### Race demo through `/docs`
 
@@ -70,6 +80,13 @@ Limits (env): `CI_PACKAGER_MAX_FILES` (20), `CI_PACKAGER_MAX_FILE_BYTES`
 4. For a late win, use `first_delay_seconds=4`, `retry_delay_seconds=0.2`,
    `first_wait_seconds=1`, `retry_fail=true`: round 2 fails, round 1 publishes.
 5. For total failure, `first_fail=true&retry_fail=true`.
+6. For the absolute cap, `first_fail=true&retry_delay_seconds=30&
+   first_wait_seconds=0.1&max_runtime_seconds=1`: round 1 fails immediately and
+   the cap fires before the retry can finish, so the job fails with a
+   runtime-limit error and publishes nothing.  Use
+   `first_delay_seconds=0.1&retry_delay_seconds=30&first_wait_seconds=0.05&
+   max_runtime_seconds=1` to see a pre-cap publication survive the cap while its
+   straggler retry is stood down.
 
 ## Layout
 

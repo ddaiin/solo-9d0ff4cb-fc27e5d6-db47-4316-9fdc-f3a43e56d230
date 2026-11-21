@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -25,6 +25,10 @@ from .models import (
 )
 from .utils import iso, parse_iso, utcnow
 
+# Single source of truth for timeout failures; kept in one place so the API,
+# the orchestrator and the storage layer report the same detail text.
+RUNTIME_LIMIT_ERROR = "attempt exceeded the job runtime limit"
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
     job_id        TEXT PRIMARY KEY,
@@ -34,7 +38,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     updated_at    TEXT NOT NULL,
     options_json  TEXT NOT NULL,
     winner_round  INTEGER,
-    winner_sha256 TEXT
+    winner_sha256 TEXT,
+    deadline_at   TEXT
 );
 
 CREATE TABLE IF NOT EXISTS attempts (
@@ -76,6 +81,32 @@ class Storage:
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.execute("PRAGMA busy_timeout=30000")
             self._conn.executescript(SCHEMA)
+            self._migrate()
+
+    def _migrate(self) -> None:
+        """Add columns/backfill state introduced after the first release."""
+        columns = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(jobs)")
+        }
+        if "deadline_at" not in columns:
+            self._conn.execute("ALTER TABLE jobs ADD COLUMN deadline_at TEXT")
+        # Backfill deadlines for rows written by older versions (e.g. an
+        # interrupted job carried across an upgrade).  These use the wall clock
+        # so the absolute cap survives restarts and process replacements.
+        legacy = self._rows(
+            "SELECT job_id, created_at, options_json FROM jobs"
+            " WHERE deadline_at IS NULL"
+        )
+        for row in legacy:
+            options = JobOptions.model_validate_json(row["options_json"])
+            deadline = parse_iso(row["created_at"]) + timedelta(
+                seconds=options.max_runtime_seconds
+            )
+            self._conn.execute(
+                "UPDATE jobs SET deadline_at = ? WHERE job_id = ?",
+                (iso(deadline), row["job_id"]),
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -96,18 +127,26 @@ class Storage:
         self, job_id: str, options: JobOptions, first_started_at: datetime
     ) -> None:
         now = iso(utcnow())
+        # The absolute cap is anchored to the wall clock at job creation so it
+        # is enforced identically after a restart instead of relying on timers
+        # that only live inside one process.
+        deadline = iso(
+            first_started_at
+            + timedelta(seconds=options.max_runtime_seconds)
+        )
         with self._lock:
             self._begin()
             try:
                 self._conn.execute(
                     "INSERT INTO jobs (job_id, state, detail, created_at, updated_at,"
-                    " options_json) VALUES (?, ?, NULL, ?, ?, ?)",
+                    " options_json, deadline_at) VALUES (?, ?, NULL, ?, ?, ?, ?)",
                     (
                         job_id,
                         JobState.RUNNING.value,
                         now,
                         now,
                         options.model_dump_json(),
+                        deadline,
                     ),
                 )
                 self._conn.execute(
@@ -121,7 +160,12 @@ class Storage:
                 raise
 
     def begin_attempt(self, job_id: str, round_no: int) -> bool:
-        """Create the retry attempt row if the job is still undecided."""
+        """Create the retry attempt row if the job is still undecided.
+
+        A retry must never be started once the absolute runtime cap has
+        passed, even if the timeout marker has not been written yet (for
+        example while the first round is still reporting its failure).
+        """
         now = iso(utcnow())
         with self._lock:
             self._begin()
@@ -129,6 +173,10 @@ class Storage:
                 job = self._row("SELECT state FROM jobs WHERE job_id = ?", job_id)
                 if job is None or job["state"] != JobState.RUNNING.value:
                     self._conn.execute("ROLLBACK")
+                    return False
+                if self._is_overdue(job_id, now):
+                    self._conn.execute("ROLLBACK")
+                    self.expire_overdue_jobs(now=now)
                     return False
                 if self._row(
                     "SELECT 1 FROM attempts WHERE job_id = ? AND round = ?",
@@ -165,9 +213,11 @@ class Storage:
     ) -> str:
         """Record an attempt result atomically.
 
-        Returns ``published``, ``superseded``, ``failed`` or ``ignored``.
-        The first accepted ZIP becomes the job's artifact; every later valid
-        result is marked ``superseded`` and can never replace it.
+        Returns ``published``, ``superseded``, ``failed``, ``expired`` or
+        ``ignored``.  The first accepted ZIP becomes the job's artifact; every
+        later valid result is marked ``superseded`` and can never replace it.
+        A result arriving after the job's absolute runtime cap returns
+        ``expired``: the undecided job is failed and no artifact is written.
         """
         now_dt = utcnow()
         now = iso(now_dt)
@@ -187,6 +237,18 @@ class Storage:
                     # Already interrupted by shutdown or stopped by a guard.
                     self._conn.execute("ROLLBACK")
                     return "ignored"
+
+                # Hard wall-clock cap: once the deadline passed, no result can
+                # be accepted any more -- no late retry publication and no
+                # straggler ZIP.  The whole undecided job fails on the cap and
+                # every still-running attempt is reaped as a timeout failure.
+                if (
+                    job["state"] == JobState.RUNNING.value
+                    and self._is_overdue(job_id, now)
+                ):
+                    self._fail_on_runtime_limit(job_id, now)
+                    self._conn.execute("COMMIT")
+                    return "expired"
 
                 if zip_sha256 is not None:
                     if (
@@ -264,6 +326,84 @@ class Storage:
                 self._conn.execute("ROLLBACK")
                 raise
 
+    def _is_overdue(self, job_id: str, now: Optional[str] = None) -> bool:
+        """Whether the absolute runtime cap for this job has passed.
+
+        Only undecided (``running``) jobs can be overdue; a published job keeps
+        its artifact and a job already terminal must not be rewritten.
+        """
+        row = self._row(
+            "SELECT state, deadline_at FROM jobs WHERE job_id = ?", job_id
+        )
+        if row is None or row["state"] != JobState.RUNNING.value:
+            return False
+        deadline = row["deadline_at"]
+        if deadline is None:  # defensive: rows always carry a deadline now
+            return False
+        return (now or iso(utcnow())) >= deadline
+
+    def _fail_on_runtime_limit(
+        self, job_id: str, now: str, error: str = RUNTIME_LIMIT_ERROR
+    ) -> None:
+        """Terminally fail an undecided job on its runtime cap.
+
+        Every still-running attempt is recorded as a timeout failure so no
+        attempt is left dangling and no later result can resurrect the job
+        (``finish_attempt`` only accepts attempts that are still ``running``).
+        The job row is failed unconditionally, so an undecided job caught in
+        the "first round failed, retry not inserted yet" gap is still settled.
+        Must be called inside an open write transaction.
+        """
+        self._conn.execute(
+            "UPDATE attempts SET state = ?, finished_at = ?, error = ?"
+            " WHERE job_id = ? AND state = ?",
+            (
+                AttemptState.FAILED.value,
+                now,
+                error,
+                job_id,
+                AttemptState.RUNNING.value,
+            ),
+        )
+        self._conn.execute(
+            "UPDATE jobs SET state = ?, detail = ?, updated_at = ?"
+            " WHERE job_id = ? AND state = ?",
+            (
+                JobState.FAILED.value,
+                error,
+                now,
+                job_id,
+                JobState.RUNNING.value,
+            ),
+        )
+
+    def expire_overdue_jobs(self, now: Optional[str] = None) -> list[str]:
+        """Fail every still-running job whose absolute cap has passed.
+
+        Used by the runtime timer and by startup reconciliation so the cap is
+        enforced even if the marker was never written (timer thread not
+        scheduled yet, or the process died at the deadline).
+        """
+        now = now or iso(utcnow())
+        expired: list[str] = []
+        with self._lock:
+            self._begin()
+            try:
+                rows = self._rows(
+                    "SELECT job_id FROM jobs WHERE state = ?"
+                    " AND deadline_at IS NOT NULL AND deadline_at <= ?",
+                    JobState.RUNNING.value,
+                    now,
+                )
+                for row in rows:
+                    self._fail_on_runtime_limit(row["job_id"], now)
+                    expired.append(row["job_id"])
+                self._conn.execute("COMMIT")
+                return expired
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
     def _maybe_fail_job(self, job_id: str, now: str) -> None:
         """Fail the job only once both rounds are terminal and nothing won."""
         job = self._row("SELECT state FROM jobs WHERE job_id = ?", job_id)
@@ -289,8 +429,10 @@ class Storage:
         """Stop attempts that exceeded the job runtime limit.
 
         A job that already published keeps its artifact; its stragglers are
-        marked superseded.  An undecided job is failed outright: the hard
-        runtime cap is terminal and must never leave a job ``running`` forever.
+        marked superseded.  An undecided job is failed outright -- even if no
+        attempt is currently ``running`` (the window between a failed first
+        round and the retry row being inserted): the hard runtime cap is
+        terminal and must never leave a job ``running`` forever.
         """
         now = iso(utcnow())
         with self._lock:
@@ -312,24 +454,8 @@ class Storage:
                             AttemptState.RUNNING.value,
                         ),
                     )
-                else:
-                    self._conn.execute(
-                        "UPDATE attempts SET state = ?, finished_at = ?, error = ?"
-                        " WHERE job_id = ? AND state = ?",
-                        (
-                            AttemptState.FAILED.value,
-                            now,
-                            error,
-                            job_id,
-                            AttemptState.RUNNING.value,
-                        ),
-                    )
-                    if job["state"] == JobState.RUNNING.value:
-                        self._conn.execute(
-                            "UPDATE jobs SET state = ?, detail = ?, updated_at = ?"
-                            " WHERE job_id = ?",
-                            (JobState.FAILED.value, error, now, job_id),
-                        )
+                elif job["state"] == JobState.RUNNING.value:
+                    self._fail_on_runtime_limit(job_id, now, error)
                 self._conn.execute("COMMIT")
             except BaseException:
                 self._conn.execute("ROLLBACK")

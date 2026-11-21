@@ -32,7 +32,7 @@ from typing import Optional
 from .config import Settings
 from .executor import verify_zip
 from .models import AttemptState, JobOptions, JobState
-from .storage import Storage
+from .storage import RUNTIME_LIMIT_ERROR, Storage
 from .utils import sha256_file, utcnow
 
 log = logging.getLogger("ci_packager.orchestrator")
@@ -54,6 +54,13 @@ class Orchestrator:
         self._timers_lock = threading.Lock()
         self._procs: dict[tuple[str, int], subprocess.Popen[bytes]] = {}
         self._procs_lock = threading.Lock()
+        # Absolute, monotonic per-job cap (created_at + max_runtime_seconds).
+        # The durable wall-clock copy lives in SQLite; these drive fast
+        # in-process gates so an executor is never even spawned past the cap.
+        self._deadlines: dict[str, float] = {}
+        # Jobs whose runtime cap has fired in this process.  Acts as a local
+        # kill switch for workers that are just about to start an executor.
+        self._expired: set[str] = set()
 
     # -- lifecycle -----------------------------------------------------
     def start(self) -> None:
@@ -65,22 +72,17 @@ class Orchestrator:
         with self._timers_lock:
             timers = [t for group in self._timers.values() for t in group.values()]
             self._timers.clear()
+            self._deadlines.clear()
         for timer in timers:
             timer.cancel()
         with self._procs_lock:
-            procs = list(self._procs.values())
-        for proc in procs:
-            if proc.poll() is None:
-                proc.terminate()
-        deadline = time.monotonic() + timeout
-        for proc in procs:
-            remaining = max(0.0, deadline - time.monotonic())
-            try:
-                proc.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:  # pragma: no cover
-                proc.kill()
+            job_ids = {key[0] for key in self._procs}
+        # Terminate + reap (SIGKILL escalation) so no orphan executor survives.
+        for job_id in job_ids:
+            self._terminate_job_procs(job_id, grace=min(5.0, timeout))
         with self._threads_lock:
             threads = list(self._threads)
+        deadline = time.monotonic() + timeout
         for thread in threads:
             remaining = max(0.0, deadline - time.monotonic())
             thread.join(timeout=remaining)
@@ -128,9 +130,24 @@ class Orchestrator:
         runtime_timer.daemon = True
         with self._timers_lock:
             self._timers[job_id] = {"wait": timer, "runtime": runtime_timer}
+            self._deadlines[job_id] = (
+                time.monotonic() + options.max_runtime_seconds
+            )
         timer.start()
         runtime_timer.start()
         return job_id
+
+    def _is_overdue(self, job_id: str) -> bool:
+        """In-process cap check; the SQLite deadline is the durable authority.
+
+        Shutdown is deliberately not folded in here: callers check ``_stop``
+        themselves so a job stopped with the service is marked "interrupted"
+        rather than misreported as a runtime timeout.
+        """
+        if job_id in self._expired:
+            return True
+        deadline = self._deadlines.get(job_id)
+        return deadline is not None and time.monotonic() >= deadline
 
     def _disarm_timer(self, job_id: str, which: Optional[str] = None) -> None:
         """Cancel the first-wait timer, the runtime timer, or (None) both.
@@ -145,11 +162,13 @@ class Orchestrator:
             if which is None:
                 timers = list(group.values())
                 self._timers.pop(job_id, None)
+                self._deadlines.pop(job_id, None)
             else:
                 timer = group.pop(which, None)
                 timers = [timer] if timer is not None else []
                 if not group:
                     self._timers.pop(job_id, None)
+                    self._deadlines.pop(job_id, None)
         for timer in timers:
             timer.cancel()
 
@@ -234,6 +253,17 @@ class Orchestrator:
     def _start_retry(
         self, job_id: str, submission_dir: Path, job_dir: Path, options: JobOptions
     ) -> None:
+        # Fast in-memory gate so no retry worker is even spawned past the cap;
+        # Storage.begin_attempt enforces the same rule against the durable
+        # wall-clock deadline for the case where the timer fired microseconds
+        # ago and the marker is not visible to this thread yet.
+        if self._is_overdue(job_id):
+            log.warning(
+                "job %s: runtime limit reached, retry will not be started", job_id
+            )
+            self.storage.expire_overdue_jobs()
+            self._terminate_job_procs(job_id)
+            return
         if not self.storage.begin_attempt(job_id, 2):
             return
         self._spawn(
@@ -243,21 +273,52 @@ class Orchestrator:
     def _runtime_deadline(self, job_id: str) -> None:
         if self._stop.is_set():
             return
+        # Mark first so any worker that is just starting an executor observes
+        # the cap even before the database marker is committed.
+        self._expired.add(job_id)
         self._disarm_timer(job_id, "runtime")
         job = self.storage.get_job(job_id)
         if job is None:
             return
-        if any(a.state == AttemptState.RUNNING for a in job.attempts):
-            log.warning("job %s: runtime limit reached, stopping attempts", job_id)
-            self.storage.stop_running(job_id, "attempt exceeded the job runtime limit")
-            self._kill_procs(job_id)
+        # Fail the undecided job and reap every in-flight attempt regardless of
+        # whether an attempt row is currently "running": the first round may
+        # already have failed while the retry has not been inserted yet, and
+        # that waiting-for-retry window must still end in a timeout failure.
+        # For an already-published job the same call only stands down stragglers
+        # (marked superseded) and never touches the published artifact.
+        if job.state == JobState.RUNNING:
+            log.warning("job %s: runtime limit reached, failing the job", job_id)
+        self.storage.stop_running(job_id, RUNTIME_LIMIT_ERROR)
+        self._terminate_job_procs(job_id)
 
-    def _kill_procs(self, job_id: str) -> None:
+    def _terminate_job_procs(self, job_id: str, grace: float = 5.0) -> None:
+        """Terminate and reap every executor process still alive for a job.
+
+        SIGTERM first, escalate to SIGKILL after ``grace`` seconds so a process
+        sleeping in the executor delay cannot survive the runtime cap.
+        """
         with self._procs_lock:
-            procs = [(k, p) for k, p in self._procs.items() if k[0] == job_id]
-        for key, proc in procs:
+            procs = [
+                (key, proc)
+                for key, proc in self._procs.items()
+                if key[0] == job_id
+            ]
+        for _key, proc in procs:
             if proc.poll() is None:
                 proc.terminate()
+        kill_at = time.monotonic() + grace
+        for _key, proc in procs:
+            if proc.poll() is not None:
+                continue
+            remaining = max(0.0, kill_at - time.monotonic())
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:  # pragma: no cover
+                    log.error("job %s: executor did not exit after SIGKILL", job_id)
 
     def _round_worker(
         self,
@@ -268,6 +329,16 @@ class Orchestrator:
         options: JobOptions,
     ) -> None:
         if self._stop.is_set():
+            return
+        # A worker queued while the cap was being enforced must never start an
+        # executor.  The attempt row (if any) is reaped by the storage layer.
+        if self._is_overdue(job_id):
+            log.warning(
+                "job %s round %s: runtime limit reached before start, skipping",
+                job_id,
+                round_no,
+            )
+            self.storage.expire_overdue_jobs()
             return
         delay = (
             options.first_delay_seconds
@@ -296,6 +367,16 @@ class Orchestrator:
         request_path.write_text(json.dumps(request), encoding="utf-8")
 
         try:
+            # Last gate immediately before the child process is created, so an
+            # executor whose round begins at the deadline is never launched.
+            if self._is_overdue(job_id):
+                log.warning(
+                    "job %s round %s: runtime limit reached, not launching executor",
+                    job_id,
+                    round_no,
+                )
+                self.storage.expire_overdue_jobs()
+                return
             rc = self._run_executor(request_path, job_id, round_no)
         except Exception as exc:  # pragma: no cover - defensive
             log.exception("job %s round %s: executor invocation failed", job_id, round_no)
@@ -306,6 +387,14 @@ class Orchestrator:
 
         if self._stop.is_set():
             return  # shutdown path handles interruption
+
+        # The cap may have fired while the executor was running; its process is
+        # terminated by the deadline handler and no result here can be accepted.
+        if self._is_overdue(job_id):
+            self.storage.expire_overdue_jobs()
+            result_path.unlink(missing_ok=True)
+            zip_path.unlink(missing_ok=True)
+            return
 
         result: Optional[dict] = None
         if result_path.exists():
@@ -346,11 +435,17 @@ class Orchestrator:
             zip_created_at=verify["created_at"],
         )
         log.info("job %s round %s: %s", job_id, round_no, outcome)
-        if outcome in ("superseded", "ignored"):
-            # The ZIP did not win (or the attempt was already settled); never
-            # keep a candidate that could be confused with the published one.
+        if outcome != "published":
+            # The ZIP did not win ("superseded"), the attempt was already
+            # settled ("ignored"), or it arrived after the runtime cap
+            # ("expired").  Never keep a candidate that could be confused with
+            # the published one -- and an expired job must not leave a ZIP that
+            # a client could mistake for a published artifact.
             zip_path.unlink(missing_ok=True)
-        elif outcome == "published":
+            if outcome == "expired":
+                self._expired.add(job_id)
+                self._disarm_timer(job_id)
+        else:
             # No retry can be started now; the runtime guard stays armed to
             # stop a straggler from the other round.
             self._disarm_timer(job_id, "wait")
@@ -359,6 +454,17 @@ class Orchestrator:
         self, job_id: str, round_no: int, error: str, options: JobOptions
     ) -> None:
         outcome = self.storage.finish_attempt(job_id, round_no, error=error)
+        if outcome == "expired":
+            # The failure landed after the cap; the storage layer already
+            # failed the job.  No retry may be scheduled past the deadline.
+            log.info(
+                "job %s round %s: failure ignored past runtime limit",
+                job_id,
+                round_no,
+            )
+            self._expired.add(job_id)
+            self._disarm_timer(job_id)
+            return
         if outcome != "failed":
             log.info("job %s round %s: failure %s", job_id, round_no, outcome)
             return
@@ -370,6 +476,9 @@ class Orchestrator:
             if job is not None and job.state == JobState.RUNNING:
                 job_dir = self.settings.artifacts_dir / job_id
                 submission_dir = self.settings.submissions_dir / job_id
+                # _start_retry re-checks the cap and the durable deadline, so a
+                # first-round failure that lands at/after the cap never spawns
+                # a retry and the job stays failed on the timeout.
                 self._start_retry(job_id, submission_dir, job_dir, options)
         else:
             # Round 2 is the last chance; nothing more to schedule.
